@@ -855,7 +855,7 @@ def _chat_messages_to_responses_input(
     messages: list[dict[str, Any]], *, is_xai_responses: bool = False, drop_replay_item_ids: bool = False,
     replay_encrypted_reasoning: bool = True, current_issuer_kind: Optional[str] = None,
     current_issuer_model: Optional[str] = None, native_compaction_eligible: bool = False,
-    client_video_read: bool = False, recall_injections: Any = None,
+    client_video_read: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert internal chat-style messages to Responses input items.
 
@@ -897,6 +897,9 @@ def _chat_messages_to_responses_input(
     Hermes' local history is never truncated by native compaction, so the full conversation is still on the
     wire.
     """
+    if native_compaction_eligible:  # stored rows sent as they are (manual compaction): the recall their provenance attests
+        from agent.memory_context import mark_stored_recall_spans
+        messages = mark_stored_recall_spans(messages)
     items: list[dict[str, Any]] = []
     # Parallel to ``items``: source chat message per item. Pruning reads a summary
     # carrier's provenance from the source; the converted item may be a lossy shape.
@@ -1000,12 +1003,7 @@ def _chat_messages_to_responses_input(
     if not native_compaction_eligible:
         return items
     from agent.compaction.native_compaction import prune_pre_checkpoint_items
-    # ``recall_injections``: the protection bound to this request (memory_context.request_protection); ``None``: the rows
-    # are stored rows (manual compaction), whose own provenance names their genuine injections.
-    if recall_injections is None:
-        from agent.memory_context import request_recall_injections
-        recall_injections = request_recall_injections(messages, sidecars=False)
-    return prune_pre_checkpoint_items(items, item_sources=item_sources, recall_injections=recall_injections)
+    return prune_pre_checkpoint_items(items, item_sources=item_sources)
 
 
 class ResponsesRouteFlags(NamedTuple):
@@ -1075,16 +1073,16 @@ def native_responses_replay_items(
         return None
     try:
         # Stored history keeps enriched request text separate. Mirror request construction
-        # without changing the rows used for anchors or persisted chat display.
-        from agent.memory_context import request_recall_injections
-        injections = request_recall_injections(messages)  # the stored rows' provenance, before the sidecars go
+        # without changing the rows used for anchors or persisted chat display. The recall each row owns is read from its
+        # provenance against what it sends (its sidecar) before the sidecars replace the text.
+        from agent.memory_context import mark_stored_recall_spans
+        messages = mark_stored_recall_spans(messages)
         if any("api_content" in msg for msg in messages):
             from agent.turn_context import substitute_api_content
             messages = [dict(msg) for msg in messages]
             for msg in messages:
                 substitute_api_content(msg)
-        return _chat_messages_to_responses_input(messages, **route._asdict(), native_compaction_eligible=True,
-                                                 recall_injections=injections)
+        return _chat_messages_to_responses_input(messages, **route._asdict(), native_compaction_eligible=True)
     except Exception:
         logger.debug(
             "native Responses replay conversion failed; using the generic fallback",

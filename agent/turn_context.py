@@ -1888,7 +1888,6 @@ def build_api_messages(
                                                current_turn_message, overlay, ext_prefetch_cache)
 
     api_messages = []
-    recall_injections: list[tuple[int, memory_context.InjectionText]] = []  # every genuine row's: the request's protection
     _tail_recall: Any = turn_recall  # the recall the current row's own block carries (an extension may widen it)
     # Only the Responses converter needs the root boundary. Mark its wire copy, not durable
     # history or unrelated transports: later user-role nudges must not renew a task deadline.
@@ -1961,16 +1960,12 @@ def build_api_messages(
         api_msg.pop("_length_continuation_nudge", None)
         if idx > root and msg.get("role") == "user" and _str_attr(agent, "api_mode") == "codex_responses":
             api_msg["_turn_continuation"] = True
-        if _str_attr(agent, "api_mode") == "codex_responses" and (_injection := memory_context.recall_injection(
-                msg, api_msg.get("content"), _tail_recall if msg is current_turn_message or msg is overlay else "")):
-            recall_injections.append((len(api_messages), _injection))
+        if _str_attr(agent, "api_mode") == "codex_responses":  # request-local: merges carry it, native retention reads it
+            memory_context.mark_recall_spans(api_msg, msg, _tail_recall if msg is current_turn_message or msg is overlay else "")
         # Strip Codex Responses fields (call_id, response_item_id): strict providers
         # reject unknown fields. New dicts keep the internal list intact for Codex.
         project_tool_calls(agent, api_msg)
         api_messages.append(api_msg)
-
-    if _str_attr(agent, "api_mode") == "codex_responses":  # by occurrence, bound to the final request (native_compaction)
-        agent._recall_protection = memory_context.pending_protection(api_messages, recall_injections)
 
     # Rows rebuilt from the session DB carry ``[screenshot]`` lines: re-attach the newest retained
     # images on this wire copy (vision.replay_recent_images; native image input only).

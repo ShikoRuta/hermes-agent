@@ -49,6 +49,9 @@ PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset(
 
 # Connector data-use requirement on a tool message; persisted inside ``display_metadata``, never sent to a model.
 DATA_USE = "data_use"
+# Request-local recall ownership (memory_context.recall_spans): set on a request's own copy of a row whose provenance
+# attests the recall it injected, carried by merged_user_copy, read by native retention; never sent, never priced.
+RECALL_SPANS = "_recall_spans"
 
 
 def _set_display_metadata_key(message: MutableMapping[str, Any], key: str, value: Any) -> None:
@@ -69,6 +72,10 @@ def merged_user_copy(first: dict, second: dict, content: Any) -> dict:
         merged["_delegated_brief"] = True
     if second.get(DATA_USE):
         merged[DATA_USE] = sorted(data_use_requirement((first, second)))
+    if first.get(RECALL_SPANS) or second.get(RECALL_SPANS):
+        from agent.memory_context import merged_recall_spans
+
+        merged[RECALL_SPANS] = merged_recall_spans(first, second, content)
     return merged
 
 
@@ -163,7 +170,7 @@ def drop_request_reasoning_tokens(messages: Any) -> None:
 # Replay carriers the preflight estimate prices at 0, exactly as the compaction tail walk does (opaque signatures,
 # duplicate reasoning copies, ordered sidecars); a mismatch between the two estimates loops compaction.
 _UNPRICED_CORE_FIELDS = frozenset({"_anthropic_content_blocks", "reasoning_details", "extra_content",
-                                   "bedrock_content_blocks", DATA_USE, REQUEST_REASONING_TOKENS})
+                                   "bedrock_content_blocks", DATA_USE, REQUEST_REASONING_TOKENS, RECALL_SPANS})
 
 
 def unpriced_replay_fields() -> frozenset[str]:

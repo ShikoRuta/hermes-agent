@@ -61,13 +61,8 @@ class _Codex:
         self.ctx.turn_recall.announce_first()
         route = classify_responses_route(self.agent)
         cm = native_compaction_context_management(self.agent, is_codex_backend=True, endpoint=route.endpoint)
-        # as assemble_api_request binds it and _build_codex_kwargs reads it: the protection of exactly this request
-        from agent.memory_context import bind_request_protection, request_protection
-
-        bind_request_protection(self.agent, wire)
         return ResponsesApiTransport().build_kwargs(self.agent.model, wire, base_url=self.agent.base_url, is_codex_backend=True,
-                                                    context_management=cm, session_id="s",
-                                                    recall_injections=request_protection(self.agent, wire))["input"]
+                                                    context_management=cm, session_id="s")["input"]
 
     def finish(self, reply: str, **extra) -> list[dict]:
         return self.ctx.messages + [{"role": "assistant", "content": reply, **extra}]

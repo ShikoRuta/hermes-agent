@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import logging
 from typing import Any, Optional
 
-from agent.memory_context import TurnRecall, bind_request_protection
+from agent.memory_context import TurnRecall
 
 from agent.delegation_context import is_delegated_child_context
 from agent.image_replay import shorten_attachment_notes
@@ -263,7 +263,6 @@ def assemble_api_request(
     from agent.message_metadata import drop_request_reasoning_tokens
 
     drop_request_reasoning_tokens(api_messages)
-    bind_request_protection(agent, api_messages)  # the final request: no other request reads its protection
     return AssembledRequest(
         "fallthrough", api_messages, tools_for_api, _moa_prepared_request,
         pending_moa_prepared_request, approx_tokens, request_pressure_tokens, approx_tokens * 4,

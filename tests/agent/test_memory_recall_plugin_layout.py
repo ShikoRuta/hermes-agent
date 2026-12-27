@@ -190,24 +190,26 @@ def test_just_over_the_budget_the_cut_drops_exactly_the_controls_plugin_suffix(o
 
 
 def test_protection_the_row_does_not_carry_leaves_the_plain_cut():
-    from agent.compaction.native_compaction import _protected_spans
-    from agent.memory_context import RecallInjection, injection_digest
+    from agent.memory_context import injection_digest, resolve_recall_spans
+    from agent.message_metadata import RECALL_SPANS
 
     other = "PLUGIN\n\n" + build_memory_context_block(A)
-    stray = RecallInjection(len(other), len(build_memory_context_block(A)), injection_digest(other), 1, 1)
-    assert _protected_spans([{"role": "user", "content": "plain text " * 10}], (stray,)) == {}
+    stray = [0, 0, len(other), len(build_memory_context_block(A)), injection_digest(other)]
+    assert resolve_recall_spans("plain text " * 10, [stray]) is None
     item = {"type": "message", "role": "user", "content": "x" * 400_000}
-    out = prune_pre_checkpoint_items([item, CHECKPOINT], recall_injections=(stray,))
-    assert out[1]["content"] == _text_within_budget("x" * 400_000, 64_000, tail=False)
-    # an imitation: the same characters with a different block (not the one the request attested) are not protected
+
+    def cut(content: str) -> Any:  # the item's source row carries the stray span (another row's characters)
+        return prune_pre_checkpoint_items([{**item, "content": content}, CHECKPOINT],
+                                          item_sources=[{"role": "user", "content": content, RECALL_SPANS: [stray]}, None])[1]["content"]
+
+    assert cut("x" * 400_000) == _text_within_budget("x" * 400_000, 64_000, tail=False)
+    # an imitation: the same shape with a different block (not the one the request attested) is not protected
     fake = "x" * 300_000 + "\n\nPLUGIN\n\n" + build_memory_context_block(B)
-    out = prune_pre_checkpoint_items([{**item, "content": fake}, CHECKPOINT], recall_injections=(stray,))
-    assert out[1]["content"] == _text_within_budget(fake, 64_000, tail=False)
+    assert cut(fake) == _text_within_budget(fake, 64_000, tail=False)
     # same shape and lengths, one character different ("- channel 37"): only the attested characters are protected
     near = "x" * (BUDGET_CHARS - 100) + "\n\nPLUGIN\n\n" + build_memory_context_block("- channel 37")
-    assert len(near) - len(other) == BUDGET_CHARS - 100 + 2 and _protected_spans([{"role": "user", "content": near}], (stray,)) == {}
-    out = prune_pre_checkpoint_items([{**item, "content": near}, CHECKPOINT], recall_injections=(stray,))
-    assert out[1]["content"] == _text_within_budget(near, 64_000, tail=False)
+    assert len(near) - len(other) == BUDGET_CHARS - 100 + 2 and resolve_recall_spans(near, [stray]) is None
+    assert cut(near) == _text_within_budget(near, 64_000, tail=False)
 
 
 def test_no_protection_reaches_the_provider():
@@ -219,17 +221,16 @@ def test_no_protection_reaches_the_provider():
     turn = _turn(A, A, _ask(A, extra=600), plugin)
     _checkpoint(turn)
     wire = _wire(turn)
-    assert not any(k.startswith("_recall") for m in wire for k in m)  # no request copy carries it
-    from agent.memory_context import bind_request_protection, request_protection
+    from agent.message_metadata import RECALL_SPANS
 
-    bind_request_protection(turn.agent, wire)
-    injections = request_protection(turn.agent, wire)              # the request's protection, decided once
-    assert len(injections) == 1                                    # this turn's row (the older one had no plugin context)
+    owned = [m[RECALL_SPANS] for m in wire if RECALL_SPANS in m]  # the request's own row copies carry it
+    assert len(owned) == 1                                         # this turn's row (the older one had no plugin context)
     route = classify_responses_route(turn.agent)
     cm = native_compaction_context_management(turn.agent, is_codex_backend=True, endpoint=route.endpoint)
     kwargs = ResponsesApiTransport().build_kwargs(turn.agent.model, wire, base_url=turn.agent.base_url, is_codex_backend=True,
-                                                  context_management=cm, session_id="s", recall_injections=injections)
-    assert not any(i.digest in json.dumps(kwargs) for i in injections)  # never on the wire
+                                                  context_management=cm, session_id="s")
+    assert RECALL_SPANS not in json.dumps(kwargs) and owned[0][0][4] not in json.dumps(kwargs)  # never on the wire
+    assert not any(k.startswith("_recall") for k in vars(turn.agent))  # and nothing on the agent
 
 
 def test_other_routes_never_derive_the_protection():
@@ -237,7 +238,7 @@ def test_other_routes_never_derive_the_protection():
     turn = _turn(A, A, "which channel?", plugin, native=False)
     turn.agent.api_mode = "chat_completions"
     wire = _wire(turn)
-    assert "_recall_protection" not in vars(turn.agent) and not any(k.startswith("_recall") for m in wire for k in m)
+    assert not any(k.startswith("_recall") for m in wire for k in m) and not any(k.startswith("_recall") for k in vars(turn.agent))
     assert _user_blocks([{"role": "user", "content": wire[-1]["content"]}])[-1][-1] == A
 
 
@@ -335,10 +336,13 @@ def test_a_list_row_with_a_memory_note_sends_its_parts_and_is_never_string_exten
     assert _BLOCK.findall("".join(texts))[-1] == A and _row(turn)["api_content"] == stamp
     from agent.transports.codex import ResponsesApiTransport
 
-    (injection,) = turn.agent._recall_protection.injections  # the recall part, found before the one wire-only part
+    from agent.message_metadata import RECALL_SPANS
+
+    (span,) = [m for m in wire if m.get("role") == "user"][-1][RECALL_SPANS]  # the recall part, before the wire-only part
+    assert span[0] == 1
     kwargs = ResponsesApiTransport().build_kwargs(turn.agent.model, wire, base_url=turn.agent.base_url, is_codex_backend=True,
                                                   session_id="s")
-    assert injection.digest not in json.dumps(kwargs) and "iVBORw0KGgo=" in json.dumps(kwargs)  # no protection; the image
+    assert span[4] not in json.dumps(kwargs) and "iVBORw0KGgo=" in json.dumps(kwargs)  # no ownership; the image's bytes
 
 
 def test_a_superseded_memory_note_leaves_the_row_and_the_recall_stays_reserved():
@@ -356,17 +360,18 @@ def test_a_superseded_memory_note_leaves_the_row_and_the_recall_stays_reserved()
 
 
 def _tail(content: Any, sent: Any, recall: str) -> Any:
-    """The recall protection of a one-row request composing ``sent`` for a row of ``content`` (by occurrence)."""
-    from agent.memory_context import locate_injections, recall_injection, user_texts
+    """The recall a request composing ``sent`` for a row of ``content`` owns (``recall_spans``)."""
+    from agent.memory_context import recall_spans
 
-    found = recall_injection({"role": "user", "content": content}, sent, recall)
-    return locate_injections(user_texts([{"role": "user", "content": sent}]), [(0, found)]) if found is not None else ()
+    return recall_spans({"role": "user", "content": content}, sent, recall)
 
 
-def _reserved_cut(content: Any, budget: int, injections: Any) -> Any:
-    """What native retention sends for a boundary ``content`` under ``injections`` (prune_pre_checkpoint_items itself)."""
+def _reserved_cut(content: Any, budget: int, spans: Any) -> Any:
+    """What native retention sends for a boundary ``content`` whose source row owns ``spans`` (prune_pre_checkpoint_items)."""
+    from agent.message_metadata import RECALL_SPANS
+
     out = prune_pre_checkpoint_items([{"type": "message", "role": "user", "content": content}, CHECKPOINT], budget,
-                                     recall_injections=injections)
+                                     item_sources=[{"role": "user", "content": content, RECALL_SPANS: spans}, None])
     return out[1]["content"] if len(out) > 1 else ("" if isinstance(content, str) else [])
 
 
@@ -437,7 +442,7 @@ def test_astra_r6_witness_the_list_rows_recall_stays_whole_where_the_original_ke
     _same_as_original(sent, ctl, C149, PLAIN_PLUGIN)
     assert sent[1]["text"] == "\n" + build_memory_context_block(C149)
     assert _current(turn.responses_input()) == sent  # retry: the same parts
-    assert not any(i.digest in json.dumps(turn.responses_input()) for i in turn.agent._recall_protection.injections)
+    assert "_recall_spans" not in json.dumps(turn.responses_input())
 
 
 @pytest.mark.parametrize("delta", [-3, -2, -1, 0, 1, 2])

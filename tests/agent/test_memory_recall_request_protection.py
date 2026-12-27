@@ -214,31 +214,28 @@ def test_an_older_turn_cut_at_the_boundary_keeps_the_original_retention(tmp_path
 @pytest.mark.parametrize("cut", [40, 90, 200])
 def test_two_injected_rows_merged_into_one_item_are_each_cut_like_the_original(cut):
     """The adjacent-user merge (a thinking-only reply dropped between two injected rows; the merged copy keeps the first
-    row's fields) through the real merge and the Responses converter: each row's injection is found in place."""
+    row's fields) through the real merge and the Responses converter: merged_user_copy carries both rows' ownership."""
     from agent.agent_runtime_helpers import drop_thinking_only_and_merge_users
     from agent.codex_responses_adapter import _chat_messages_to_responses_input
     from agent.compaction.native_compaction import _approx_tokens
-    from agent.memory_context import compose_user_api_content, locate_injections, recall_injection, stamp_recall_origin, user_texts
+    from agent.memory_context import compose_user_api_content, mark_recall_spans, stamp_recall_origin
 
-    rows, originals = [], []
+    wire, originals = [], []
     for ask, recall in (("older ask " * 20, C36), ("newer ask " * 20, C149)):
         row = {"role": "user", "content": ask}
         stamp_recall_origin(row, recall)
-        rows.append((row, compose_user_api_content(ask, recall, PLUGIN)))
+        api = {"role": "user", "content": compose_user_api_content(ask, recall, PLUGIN)}
+        mark_recall_spans(api, row)
+        assert api.get("_recall_spans")
+        wire += [api, {"role": "assistant", "content": "", "_thinking_prefill": True}]
         originals.append("\n\n".join([ask, build_memory_context_block(recall), PLUGIN]))
-    found = [(k, recall_injection(row, sent)) for k, (row, sent) in enumerate(rows)]
-    assert all(t for _, t in found)
-    injections = locate_injections(user_texts([{"role": "user", "content": sent} for _, sent in rows]), found)
-    assert len(injections) == 2
-    wire = [{"role": "user", "content": rows[0][1]}, {"role": "assistant", "content": "", "_thinking_prefill": True},
-            {"role": "user", "content": rows[1][1]}]
-    merged = drop_thinking_only_and_merge_users(wire, drop_codex_reasoning_items=False)
-    assert len(merged) == 1  # the two injected rows are one item now
+    merged = drop_thinking_only_and_merge_users(wire[:3], drop_codex_reasoning_items=False)
+    assert len(merged) == 1 and len(merged[0]["_recall_spans"]) == 2  # the two injected rows are one item now
     original = "\n\n".join(originals)
     budget = _approx_tokens(original) - cut
-    items = _chat_messages_to_responses_input(merged, native_compaction_eligible=False)
+    items = _chat_messages_to_responses_input(merged, native_compaction_eligible=True)
     kept = prune_pre_checkpoint_items([*items, {"type": "compaction", "encrypted_content": "cp"}], budget,
-                                      recall_injections=injections)
+                                      item_sources=[merged[0]] * len(items) + [None])
     sent = next(_texts(i) for i in kept if i.get("role") == "user")
     _like_original(sent, [_text_within_budget(original, budget, tail=False)], C149 if cut < 150 else C36, PLUGIN)
     assert build_memory_context_block(C36) in sent[0]  # the older row's block, whole and in its own place
@@ -275,15 +272,23 @@ def test_without_a_checkpoint_or_when_everything_fits_nothing_is_cut(tmp_path, m
         assert texts[-1] == PLUGIN + "\n\n" + build_memory_context_block(C149)  # the request's own order, whole
 
 
-def test_the_preflight_estimate_and_the_request_agree(tmp_path, monkeypatch):
-    """The checkpoint-pruned preflight estimate reads the stored rows' own provenance (no request copy): it prices the same
-    cut the continuation request sends."""
+@pytest.mark.parametrize("shape", ["list", "string"])
+def test_the_preflight_estimate_and_the_request_agree(tmp_path, monkeypatch, shape):
+    """The checkpoint-pruned preflight estimate reads the stored rows' own provenance (no request copy), before a string
+    row's api_content sidecar replaces its text: it prices the same cut the continuation request sends."""
     from agent.codex_responses_adapter import native_replay_route, native_responses_replay_items
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    ask = _ask(BUDGET * 4 - 4 - BLOCK149 - 40)
     agent = _agent(tmp_path, C149, prefill="")
-    first, sent = _run(agent, [{"type": "text", "text": ask}], None, PLUGIN, [_checkpoint(), _message("done")])
+    if shape == "list":
+        ask = _ask(BUDGET * 4 - 4 - BLOCK149 - 40)
+        first, sent = _run(agent, [{"type": "text", "text": ask}], None, PLUGIN, [_checkpoint(), _message("done")])
+    else:
+        ask = _ask(BUDGET * 4 - 4 - BLOCK149 - 4 - len(PLUGIN) + 40)  # 40 characters over: the cut lands in the block
+        first, sent = _run(agent, ask, None, PLUGIN, [_checkpoint(), _message("done")])
+        assert any("api_content" in m for m in first["messages"])  # the composed text lives in the sidecar
+        _like_original(_target(sent[-1]), [_text_within_budget("\n\n".join([ask, build_memory_context_block(C149), PLUGIN]),
+                                                               BUDGET, tail=False)], C149, PLUGIN)
     rows = [m for m in first["messages"] if m.get("role") != "assistant" or m.get("codex_reasoning_items")]
     items = native_responses_replay_items(native_replay_route(agent), rows)
     stored = next(_texts(i) for i in items if i.get("role") == "user" and any(LEAD in t for t in _texts(i)))
@@ -321,32 +326,30 @@ def test_a_pasted_copy_before_the_genuine_row_is_cut_like_the_users_own_text(tmp
 
 @pytest.mark.parametrize("order", ["genuine-first", "copy-first"])
 def test_in_one_merged_item_only_the_genuine_occurrence_is_protected(order):
-    """The real adjacent-user merge puts A's genuine injection and B's byte-identical copy in one item: the request's
-    protection names A's occurrence, never the copy, in either order."""
+    """The real adjacent-user merge puts A's genuine injection and B's byte-identical copy in one item: only A's own
+    (request-local) ownership is carried, never the copy, in either order."""
     from agent.agent_runtime_helpers import drop_thinking_only_and_merge_users
     from agent.codex_responses_adapter import _chat_messages_to_responses_input
     from agent.compaction.native_compaction import _approx_tokens
-    from agent.memory_context import compose_user_api_content, request_recall_injections, stamp_recall_origin
+    from agent.memory_context import compose_user_api_content, mark_recall_spans, stamp_recall_origin
 
     genuine = {"role": "user", "content": "genuine ask"}
     stamp_recall_origin(genuine, C149)
-    genuine["api_content"] = compose_user_api_content("genuine ask", C149, PLUGIN)
+    genuine_text = compose_user_api_content("genuine ask", C149, PLUGIN)
+    api_genuine = {"role": "user", "content": genuine_text}
+    mark_recall_spans(api_genuine, genuine)
     copy_row = {"role": "user", "content": "x" * 2000 + "\n\n" + PLUGIN + "\n\n" + build_memory_context_block(C149)}
-    rows = [genuine, copy_row] if order == "genuine-first" else [copy_row, genuine]
-    injections = request_recall_injections(rows)  # the stored rows' own provenance (a preflight-style derivation)
-    assert len(injections) == 1 and injections[0].total == 2
-    wire = [{"role": "user", "content": r.get("api_content") or r["content"]} for r in rows]
+    wire = [api_genuine, copy_row] if order == "genuine-first" else [copy_row, api_genuine]
     merged = drop_thinking_only_and_merge_users([wire[0], {"role": "assistant", "content": "", "_thinking_prefill": True}, wire[1]],
                                                 drop_codex_reasoning_items=False)
-    assert len(merged) == 1
+    assert len(merged) == 1 and len(merged[0]["_recall_spans"]) == 1
     whole = merged[0]["content"]
-    genuine_text = genuine["api_content"]
     original = whole.replace(genuine_text, "\n\n".join(["genuine ask", build_memory_context_block(C149), PLUGIN]))
     items = _chat_messages_to_responses_input(merged, native_compaction_eligible=False)
     for cut in (40, 120, 300):
         budget = _approx_tokens(whole) - cut
         kept = prune_pre_checkpoint_items([*items, {"type": "compaction", "encrypted_content": "cp"}], budget,
-                                          recall_injections=injections)
+                                          item_sources=[merged[0]] * len(items) + [None])
         sent = next(_texts(i) for i in kept if i.get("role") == "user")[0]
         ctl = _text_within_budget(original, budget, tail=False)
         assert sorted(sent) == sorted(ctl)  # the original's characters, so its cost
@@ -362,30 +365,32 @@ def test_in_one_merged_item_only_the_genuine_occurrence_is_protected(order):
                 genuine_text, "genuine ask\n\n" + PLUGIN + "\n\n" + build_memory_context_block(C149))
 
 
-def test_the_protection_is_bound_to_the_request_it_was_derived_for(tmp_path, monkeypatch):
-    """The real assembly binds its protection to its final request; the same agent converting other rows (another request)
-    reads none, and the request itself reads it on every attempt."""
-    from agent.memory_context import request_protection
+def test_another_request_with_byte_identical_user_text_but_no_provenance_is_cut_as_typed(tmp_path, monkeypatch):
+    """The real assembly marks ownership on its own row copies. Another request on the same agent whose user text is
+    byte-identical but built from rows without provenance owns nothing: its copy is cut as typed (the agent holds no
+    protection a later request could read)."""
     from agent.turn_request_assembly import assemble_api_request
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     ask = _ask(BUDGET * 4 - 4 - BLOCK149 - 40)
     agent = _agent(tmp_path, C149)
     first, _ = _run(agent, [{"type": "text", "text": ask}], None, PLUGIN, [_checkpoint(), _message("done")])
-    rows = first["messages"]
     agent._current_turn_timestamp = 0.0
-    asm = assemble_api_request(agent, messages=rows, current_turn_user_idx=0, _ext_prefetch_cache="", _plugin_user_context="",
-                               active_system_prompt="", pending_moa_prepared_request=None,
+    asm = assemble_api_request(agent, messages=first["messages"], current_turn_user_idx=0, _ext_prefetch_cache="",
+                               _plugin_user_context="", active_system_prompt="", pending_moa_prepared_request=None,
                                request_logger=logging.getLogger(__name__))
-    assert request_protection(agent, asm.api_messages)               # this request, every attempt
-    assert request_protection(agent, copy.deepcopy(asm.api_messages))
-    other = copy.deepcopy(asm.api_messages)
-    at = next(i for i, m in enumerate(other) if m.get("role") == "user") + 1  # right after A: B is the newest, cut first
-    other.insert(at, {"role": "user", "content": "x" * 300_000 + "\n\n" + PLUGIN + "\n\n" + build_memory_context_block(C149)})
-    assert request_protection(agent, other) == ()                    # another request reads none
-    kwargs = agent._build_api_kwargs(other)
-    cut = next(_texts(i) for i in kwargs["input"] if i.get("role") == "user")
-    assert cut == [_text_within_budget(other[at]["content"], BUDGET, tail=False)]  # the copy is cut as typed
+    rebuilt = [{k: copy.deepcopy(v) for k, v in m.items() if k != "_recall_spans"} for m in asm.api_messages]
+    assert [m.get("content") for m in rebuilt] == [m.get("content") for m in asm.api_messages]  # identical user text
+    kwargs = agent._build_api_kwargs(rebuilt)                          # the real kwargs builder and converter
+    item = next(i for i in kwargs["input"] if i.get("role") == "user" and any(LEAD in t for t in _texts(i)))
+    whole = [p["text"] for p in next(m for m in rebuilt if m.get("role") == "user")["content"]]
+    assert _texts(item) == [t["text"] for t in _truncate_input_text_parts(
+        [{"type": "input_text", "text": t} for t in whole], BUDGET, tail=False)]  # a plain head: nothing reordered
+    kwargs = agent._build_api_kwargs(asm.api_messages)                 # the request itself: its own row is protected
+    item = next(i for i in kwargs["input"] if i.get("role") == "user" and any(LEAD in t for t in _texts(i)))
+    _like_original(_texts(item), _original_list("", ask, C149, PLUGIN), C149, PLUGIN)
+    assert len([m for m in asm.api_messages if m.get("_recall_spans")]) == 1  # owned by the request's own row copy
+    assert not any(k.startswith("_recall") for k in vars(agent))      # and nothing on the agent
 
 
 def test_manual_native_compaction_protects_the_stored_rows_by_their_own_provenance(tmp_path, monkeypatch):
@@ -414,13 +419,66 @@ def test_manual_native_compaction_protects_the_stored_rows_by_their_own_provenan
 
 
 def test_a_prefill_carrying_a_copy_is_never_protected(tmp_path, monkeypatch):
-    """A configured user-role prefill ending with a byte-identical copy of this turn's genuine injection is inserted after
-    the protection is derived and merged into the row: its copy is cut as written (the protection no longer matches the
-    request and is dropped, failing safe), exactly as the original cuts it."""
+    """A configured user-role prefill ending with a byte-identical copy of this turn's genuine injection, merged into the
+    row: the retention cut lands inside the prefill's copy, which is cut as written, exactly as the original cuts it."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     copy_text = PLUGIN + "\n\n" + build_memory_context_block(C149)
-    prefill = "x" * (BUDGET * 4 - 300) + "\n\n" + copy_text  # the retention cut lands inside the prefill's copy
+    prefill = "x" * (BUDGET * 4 - 300) + "\n\n" + copy_text
     agent = _agent(tmp_path, C149, prefill=prefill)
     _, sent = _run(agent, [{"type": "text", "text": _ask(2000)}], None, PLUGIN, [_checkpoint(), _message("done")])
     item = next(i for i in sent[-1]["input"] if i.get("role") == "user" and "x" * 100 in "".join(_texts(i)))
     assert _texts(item) == [_text_within_budget(prefill, BUDGET, tail=False)]
+
+
+@pytest.mark.parametrize("delta", [-2, 0, 2, 40])
+def test_a_short_identical_prefill_kept_whole_leaves_the_genuine_injection_protected(tmp_path, monkeypatch, delta):
+    """The prefill is exactly a byte-identical copy of this turn's genuine injection, short enough to be kept whole; the
+    retention cut lands inside the GENUINE injection of the merged row. The genuine injection is cut like the original
+    (main: [prefill][ask][block]["\\n\\n" + plugin]) and the prefill is left as written."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    copy_text = PLUGIN + "\n\n" + build_memory_context_block(C149)
+    agent = _agent(tmp_path, C149, prefill=copy_text)
+    ask = _ask(BUDGET * 4 - len(copy_text) - 4 - BLOCK149 - delta)
+    _, sent = _run(agent, [{"type": "text", "text": ask}], None, PLUGIN, [_checkpoint(), _message("done")])
+    texts = _target(sent[-1])
+    assert texts[0] == copy_text                                       # the prefill, whole and as written
+    _like_original(texts, _original_list(copy_text, ask, C149, PLUGIN), C149, PLUGIN)
+
+
+def test_selection_that_drops_the_genuine_row_leaves_an_identical_prefill_unprotected(tmp_path, monkeypatch):
+    """A context engine's select_context drops the turn that carried the genuine injection; a prefill holding a
+    byte-identical copy remains (the request's count of those characters is unchanged). The copy is cut as written."""
+    from agent.context_engine import ContextEngine
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    copy_text = PLUGIN + "\n\n" + build_memory_context_block(C149)
+    first, _ = _run(_agent(tmp_path, C149), "OLDER ASK: router-7 drops on 5 GHz", None, PLUGIN, [_message("noted")])
+    prefill = "x" * (BUDGET * 4 - 300) + "\n\n" + copy_text       # the cut lands inside the prefill's copy
+    agent = _agent(tmp_path, "", prefill=prefill)
+
+    def select_context(self, messages, **kwargs):                      # drop the older turn (its genuine row and reply)
+        return [m for m in messages if "OLDER ASK" not in json.dumps(m.get("content")) and m.get("content") != "noted"]
+
+    with patch.object(type(agent.context_compressor), "select_context", select_context, create=True):
+        assert type(agent.context_compressor).select_context is not ContextEngine.select_context
+        _, sent = _run(agent, "short follow-up", first["messages"], "", [_checkpoint(), _message("done")])
+    assert "OLDER ASK" not in json.dumps(sent[-1]["input"])            # the genuine row is gone
+    item = next(i for i in sent[-1]["input"] if i.get("role") == "user" and "x" * 100 in "".join(_texts(i)))
+    assert _texts(item) == [_text_within_budget(prefill, BUDGET, tail=False)]
+
+
+def test_request_local_ownership_is_never_priced_or_sent():
+    """The key the request's own row copies carry is priced like its absence and never reaches the wire."""
+    from agent.memory_context import compose_user_api_content, mark_recall_spans, stamp_recall_origin
+    from agent.model_metadata import estimate_messages_tokens_rough
+    from agent.transports.codex import ResponsesApiTransport
+
+    row = {"role": "user", "content": "ask"}
+    stamp_recall_origin(row, C149)
+    api = {"role": "user", "content": compose_user_api_content("ask", C149, PLUGIN)}
+    mark_recall_spans(api, row)
+    assert api.get("_recall_spans")
+    bare = {k: v for k, v in api.items() if k != "_recall_spans"}
+    assert estimate_messages_tokens_rough([api]) == estimate_messages_tokens_rough([bare])
+    kwargs = ResponsesApiTransport().build_kwargs("gpt-5.6-codex", [api], base_url=CODEX, is_codex_backend=True, session_id="s")
+    assert "_recall_spans" not in json.dumps(kwargs)

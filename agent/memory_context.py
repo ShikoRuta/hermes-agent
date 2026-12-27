@@ -15,9 +15,10 @@ import re
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, Optional
 from session_rules.turns import sanitize_context
 from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
+from agent.message_metadata import RECALL_SPANS
 
 logger = logging.getLogger(__name__)
 
@@ -533,7 +534,6 @@ def _recall_block_body(raw_context: str) -> str:
 
 # The opening a block written by ``build_memory_context_block`` starts with (Hermes' own framing).
 _RECALL_HEAD = "<memory-context>\n" + _RECALL_NOTE + "\n\n"
-_RECALL_CLOSE = "</memory-context>"
 
 
 def _owned_suffix(text: str, digests: Iterable[str]) -> Optional[re.Match[str]]:
@@ -599,147 +599,92 @@ def owned_recall_tail(content: Any, sent: Any, digests: Iterable[str]) -> Option
     return start - lead, len(text) - start, after
 
 
-class InjectionText(NamedTuple):
-    """The characters of one plugin-then-recall injection: ``length`` characters of ``plugin context + "\\n\\n" + block``
-    ending a user row's composed text, the last ``owned`` of them Hermes' provenance-attested block, ``digest`` their
-    ``injection_digest``."""
-
-    length: int
-    owned: int
-    digest: str
-
-
-class RecallInjection(NamedTuple):
-    """One genuine injection of one request, by occurrence: the ``ordinal``-th of the ``total`` occurrences of its characters
-    across the request's user texts, in request order (``injection_occurrences``). The characters alone are not origin
-    (a user can paste the same bytes into another row); their place in the request is."""
-
-    length: int
-    owned: int
-    digest: str
-    ordinal: int
-    total: int
-
-
-@dataclass(frozen=True)
-class RequestProtection:
-    """The recall protection of one request: its genuine injections, and the request it is bound to
-    (``bind_request_protection``; ``None`` until the request is final)."""
-
-    injections: tuple[RecallInjection, ...] = ()
-    fingerprint: Optional[str] = None
-
-
 def injection_digest(text: str) -> str:
-    """The content address of one injection's characters (``InjectionText.digest``)."""
+    """The content address of one injection's characters (a recall span's last field)."""
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def recall_injection(message: Mapping[str, Any], sent: Any, recall: Any = "") -> Optional[InjectionText]:
-    """The injection the bytes a request sends for user row ``message`` end with (``owned_recall_tail``), attested by the row's
-    provenance plus ``recall`` (the recall this request composed, even where the store refused to record it). ``None``
-    without one, or without plugin context before the block: then the row already reads like the full-injection control."""
+def recall_spans(message: Mapping[str, Any], sent: Any, recall: Any = "") -> list[list[Any]]:
+    """The recall span the bytes a request sends for user row ``message`` end with (``owned_recall_tail``), attested by the
+    row's provenance plus ``recall`` (the recall this request composed, even where the store refused to record it): one
+    ``[part, end, length, owned, digest]`` where ``part`` counts content parts from the last (a string is one part),
+    ``end`` counts characters from that part's end, ``length`` covers ``plugin + "\\n\\n" + block`` and the last
+    ``owned`` of them are Hermes' block. Tail-relative, so the adjacent-user merge only shifts the first row's spans
+    (``merged_recall_spans``). Empty without an attested block after plugin context (that row reads like the control)."""
     if message.get("role") != "user":
-        return None
+        return []
     digests = recall_origin_digests(message)
     if isinstance(recall, str) and recall.strip():
         digests = [*digests, _recall_digest(_recall_block_body(recall))]
-    tail = owned_recall_tail(message.get("content"), sent, digests)
+    tail = owned_recall_tail(message.get("content"), sent, digests) if digests else None
     if tail is None or tail[0] == 0:
-        return None
+        return []
     plugin, owned, after = tail
     text = sent if isinstance(sent, str) else sent[len(sent) - 1 - after].get("text")
-    segment = text[len(text) - plugin - owned:]
-    return InjectionText(len(segment), owned, injection_digest(segment))
+    return [[after, 0, plugin + owned, owned, injection_digest(text[len(text) - plugin - owned:])]]
 
 
-def user_texts(messages: Iterable[Any]) -> list[list[str]]:
-    """Per user message (a chat row or a Responses message item), its text parts in order."""
+def mark_recall_spans(api_msg: dict[str, Any], message: Mapping[str, Any], recall: Any = "") -> None:
+    """Record on a request's own copy of user row ``message`` the recall it genuinely injected (``recall_spans``): the
+    request-local ownership the adjacent-user merge carries (``merged_recall_spans``) and native retention reads at the
+    cut. A prefill, a pasted copy or another request's row carries none; the key is never sent or priced."""
+    if spans := recall_spans(message, api_msg.get("content"), recall):
+        api_msg[RECALL_SPANS] = spans
+
+
+def mark_stored_recall_spans(rows: list[Any]) -> list[Any]:
+    """``rows`` (stored rows: manual compaction, the checkpoint-pruned preflight estimate) with each genuine row's recall
+    span marked on a copy, from the provenance the row persists (its ``api_content`` sidecar is what it sends, if any)."""
+    from agent.memory_delta import wire_content
+
     out = []
-    for m in messages:
-        if not isinstance(m, Mapping) or m.get("role") != "user" or m.get("type", "message") != "message":
-            continue
-        c = m.get("content")
-        out.append([c] if isinstance(c, str) else
-                   [p["text"] for p in c if isinstance(p, Mapping) and isinstance(p.get("text"), str)] if isinstance(c, list) else [])
+    for row in rows:
+        if isinstance(row, Mapping) and row.get("role") == "user" and RECALL_SPANS not in row:
+            sidecar = row.get("api_content")
+            sent = wire_content(row.get("content"), sidecar) if isinstance(sidecar, str) and sidecar else row.get("content")
+            if spans := recall_spans(row, sent):
+                row = {**row, RECALL_SPANS: spans}
+        out.append(row)
     return out
 
 
-def injection_occurrences(texts: list[list[str]], injection: Any) -> list[tuple[int, int, int, int]]:
-    """Every occurrence of ``injection``'s characters in ``texts`` (``user_texts``), in request order, as
-    ``(message, part, start, stop)``."""
-    length, owned, digest = injection[0], injection[1], injection[2]
-    found = []
-    for row, parts in enumerate(texts):
-        for part, text in enumerate(parts):
-            scan = taken = 0  # the next fence close to try; the end of the last occurrence (occurrences never overlap)
-            while (close := text.find(_RECALL_CLOSE, scan)) >= 0:
-                end = close + len(_RECALL_CLOSE)
-                start = end - length
-                scan = close + 1
-                if start >= taken and text.startswith("<memory-context>", end - owned) and \
-                        injection_digest(text[start:end]) == digest:
-                    found.append((row, part, start, end))
-                    taken = scan = end
-    return found
+def merged_recall_spans(first: Mapping[str, Any], second: Mapping[str, Any], content: Any) -> list[list[Any]]:
+    """The recall spans of two adjacent user rows merged into ``content`` (``agent_runtime_helpers._merge_user_content``):
+    the second row's stand, the first row's shift by what now follows them."""
+    def parts(value: Any) -> int:
+        return len(value) if isinstance(value, list) else int(bool(value))
+
+    head = first.get("content")
+    shifted = []
+    for part, end, length, owned, digest in first.get(RECALL_SPANS) or ():
+        if isinstance(content, str):
+            shifted.append([part, end + len(content) - len(head if isinstance(head, str) else ""), length, owned, digest])
+        else:
+            shifted.append([part + len(content) - parts(head), end, length, owned, digest])
+    return shifted + [list(span) for span in second.get(RECALL_SPANS) or ()]
 
 
-def locate_injections(texts: list[list[str]], found: Iterable[tuple[int, InjectionText]]) -> tuple[RecallInjection, ...]:
-    """Each genuine injection ``found`` as ``(user message, InjectionText)``, named by its occurrence in ``texts``: the
-    message's own (last) occurrence of those characters, counted among all of the request's."""
-    out = []
-    for row, text in found:
-        occurrences = injection_occurrences(texts, text)
-        own = [k for k, o in enumerate(occurrences) if o[0] == row]
-        if own:
-            out.append(RecallInjection(*text, own[-1] + 1, len(occurrences)))
-    return tuple(out)
-
-
-def request_recall_injections(rows: Iterable[Mapping[str, Any]], *, sidecars: bool = True) -> tuple[RecallInjection, ...]:
-    """The recall protection of a request replaying stored ``rows`` (a row's ``api_content`` sent where it has one and
-    ``sidecars``; a list row's context part is one of its own parts): every row's genuine injection, current or historical,
-    from the provenance the row persists, named by its occurrence among the request's user texts."""
-    from agent.memory_delta import wire_content
-
-    sent_rows, found = [], []
-    for row in rows:
-        if not isinstance(row, Mapping) or row.get("role") != "user":
+def resolve_recall_spans(content: Any, spans: Any) -> Optional[list[list[tuple[int, int, int]]]]:
+    """``spans`` (``recall_spans``) located in ``content`` (a string, or a list of parts; a Responses item's or a chat
+    row's): per part, the ``(start, stop, owned)`` of each span whose characters still are the attested ones (a span that
+    no longer matches is dropped: fail safe). ``None`` when none resolves."""
+    texts = [content] if isinstance(content, str) else \
+        [p.get("text") if isinstance(p, Mapping) else None for p in content] if isinstance(content, list) else []
+    found: list[list[tuple[int, int, int]]] = [[] for _ in texts]
+    for span in spans or ():
+        if not (isinstance(span, (list, tuple)) and len(span) == 5):
             continue
-        sidecar = row.get("api_content") if sidecars else None
-        sent = wire_content(row.get("content"), sidecar) if isinstance(sidecar, str) and sidecar else row.get("content")
-        if (hit := recall_injection(row, sent)) is not None:
-            found.append((len(sent_rows), hit))
-        sent_rows.append({"role": "user", "content": sent})
-    return locate_injections(user_texts(sent_rows), found)
-
-
-def pending_protection(api_messages: list[Any], found: Iterable[tuple[int, InjectionText]]) -> RequestProtection:
-    """The protection ``build_api_messages`` derives: ``found`` holds ``(request index, InjectionText)`` per genuine row."""
-    users = [i for i, m in enumerate(api_messages) if isinstance(m, Mapping) and m.get("role") == "user"]
-    return RequestProtection(locate_injections(user_texts(api_messages), [(users.index(i), t) for i, t in found if i in users]))
-
-
-def _request_fingerprint(api_messages: Iterable[Any]) -> str:
-    return injection_digest("\x01".join("\x00".join(parts) for parts in user_texts(api_messages)))
-
-
-def bind_request_protection(agent: Any, api_messages: list[Any]) -> None:
-    """Bind the agent's pending protection to the final request (after prefills, merges and normalization): an injection
-    whose occurrences no longer add up is dropped, and no other request reads it (``request_protection``)."""
-    pending = getattr(agent, "_recall_protection", None)
-    if isinstance(pending, RequestProtection):
-        texts = user_texts(api_messages)
-        kept = tuple(i for i in pending.injections if len(injection_occurrences(texts, i)) == i.total)
-        agent._recall_protection = RequestProtection(kept, _request_fingerprint(api_messages))
-
-
-def request_protection(agent: Any, api_messages: list[Any]) -> tuple[RecallInjection, ...]:
-    """The protection bound to exactly this request, or none."""
-    bound = getattr(agent, "_recall_protection", None)
-    if isinstance(bound, RequestProtection) and bound.fingerprint and bound.fingerprint == _request_fingerprint(api_messages):
-        return bound.injections
-    return ()
+        part, end, length, owned, digest = span
+        at = len(texts) - 1 - part if type(part) is int else -1
+        text = texts[at] if 0 <= at < len(texts) else None
+        if not isinstance(text, str) or type(end) is not int or type(length) is not int or type(owned) is not int:
+            continue
+        stop = len(text) - end
+        start = stop - length
+        if 0 < owned < length and start >= 0 and text.startswith("<memory-context>", stop - owned) and \
+                not any(s < stop and start < e for s, e, _ in found[at]) and injection_digest(text[start:stop]) == digest:
+            found[at].append((start, stop, owned))
+    return [sorted(f) for f in found] if any(found) else None
 
 
 def judged_recall(agent: Any, state: TurnRecall, rows: list[Any], root: int, current: Any, overlay: Any, recall: Any) -> Any:
