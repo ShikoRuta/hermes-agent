@@ -855,7 +855,7 @@ def _chat_messages_to_responses_input(
     messages: list[dict[str, Any]], *, is_xai_responses: bool = False, drop_replay_item_ids: bool = False,
     replay_encrypted_reasoning: bool = True, current_issuer_kind: Optional[str] = None,
     current_issuer_model: Optional[str] = None, native_compaction_eligible: bool = False,
-    client_video_read: bool = False,
+    client_video_read: bool = False, recall_injections: Any = None,
 ) -> list[dict[str, Any]]:
     """Convert internal chat-style messages to Responses input items.
 
@@ -1000,7 +1000,12 @@ def _chat_messages_to_responses_input(
     if not native_compaction_eligible:
         return items
     from agent.compaction.native_compaction import prune_pre_checkpoint_items
-    return prune_pre_checkpoint_items(items, item_sources=item_sources)
+    # ``recall_injections``: the protection bound to this request (memory_context.request_protection); ``None``: the rows
+    # are stored rows (manual compaction), whose own provenance names their genuine injections.
+    if recall_injections is None:
+        from agent.memory_context import request_recall_injections
+        recall_injections = request_recall_injections(messages, sidecars=False)
+    return prune_pre_checkpoint_items(items, item_sources=item_sources, recall_injections=recall_injections)
 
 
 class ResponsesRouteFlags(NamedTuple):
@@ -1071,12 +1076,15 @@ def native_responses_replay_items(
     try:
         # Stored history keeps enriched request text separate. Mirror request construction
         # without changing the rows used for anchors or persisted chat display.
+        from agent.memory_context import request_recall_injections
+        injections = request_recall_injections(messages)  # the stored rows' provenance, before the sidecars go
         if any("api_content" in msg for msg in messages):
             from agent.turn_context import substitute_api_content
             messages = [dict(msg) for msg in messages]
             for msg in messages:
                 substitute_api_content(msg)
-        return _chat_messages_to_responses_input(messages, **route._asdict(), native_compaction_eligible=True)
+        return _chat_messages_to_responses_input(messages, **route._asdict(), native_compaction_eligible=True,
+                                                 recall_injections=injections)
     except Exception:
         logger.debug(
             "native Responses replay conversion failed; using the generic fallback",

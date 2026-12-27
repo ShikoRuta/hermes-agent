@@ -267,6 +267,91 @@ def _truncate_input_text_parts(content: list[dict[str, Any]], budget: int, *, ta
     return head[::-1] if tail else head
 
 
+def _protected_spans(items: list[Any], injections: Any) -> dict[int, list[list[tuple[int, int, int]]]]:
+    """Where the request's genuine recall ``injections`` (``memory_context.RecallInjection``) sit among ``items``.
+
+    Each is its ``ordinal``-th occurrence among all of the request's user texts (``memory_context.injection_occurrences``),
+    wherever the merges and the historical transition put it; a copy of the same characters elsewhere (a user's paste) is
+    another occurrence and is never taken. An injection whose occurrences no longer add up to its ``total`` (not this
+    request) is skipped. Per item index, per text part, the ``(start, end, owned)`` spans in order."""
+    from agent.memory_context import injection_occurrences, user_texts
+
+    users = [i for i, item in enumerate(items) if user_texts([item])]
+    texts = user_texts([items[i] for i in users])
+    spans: dict[int, list[list[tuple[int, int, int]]]] = {}
+    for injection in injections or ():
+        occurrences = injection_occurrences(texts, injection) if len(injection) == 5 else []
+        if len(occurrences) == injection[4] and 1 <= injection[3] <= len(occurrences):
+            row, part, start, stop = occurrences[injection[3] - 1]
+            spans.setdefault(users[row], [[] for _ in texts[row]])[part].append((start, stop, injection[1]))
+    return {k: [sorted(found) for found in v] for k, v in spans.items()}
+
+
+def _as_control(text: str, spans: list[tuple[int, int, int]]) -> str:
+    """``text`` with each injection ``[plugin + "\\n\\n"][block]`` written as full injection writes it: ``[block]["\\n\\n" + plugin]``."""
+    out, pos = [], 0
+    for start, stop, owned in spans:
+        segment = text[start:stop]
+        out += [text[pos:start], segment[-owned:], segment[-owned - 2:-owned], segment[:-owned - 2]]
+        pos = stop
+    return "".join(out) + text[pos:]
+
+
+def _restore_order(control: str, kept: str, spans: list[tuple[int, int, int]]) -> Optional[str]:
+    """The head ``kept`` of ``control`` emitted in the request's order: the same characters, so the same cost.
+
+    An injection kept whole goes back to ``[plugin + "\\n\\n"][block]``. One the cut reaches after its whole block, with ``k``
+    characters of ``"\\n\\n" + plugin``, becomes ``[plugin[:k - 2] + "\\n\\n"][block]`` (``k < 2``: the ``k`` separator characters
+    before the block): the control's plugin prefix, recall last. One cut inside its block keeps the control's own head
+    (the pre-existing outcome). ``None`` when ``kept`` is not a head of ``control``."""
+    if not control.startswith(kept):
+        return None
+    cut, out, pos = len(kept), [], 0
+    for start, stop, owned in spans:
+        if cut <= start:
+            break
+        block = control[start:start + owned]
+        sep, plugin = control[start + owned:start + owned + 2], control[start + owned + 2:stop]
+        out.append(kept[pos:start])
+        if cut >= stop:
+            out.append(plugin + sep + block)
+            pos = stop
+            continue
+        if cut >= start + owned:
+            k = cut - start - owned
+            out.append((plugin[:k - 2] + sep if k >= 2 else sep[:k]) + block)
+        else:
+            out.append(kept[start:cut])
+        pos = cut
+        break
+    return "".join(out) + kept[pos:cut]
+
+
+def _cut_keeping_recall(content: Any, budget: int, spans: Optional[list[list[tuple[int, int, int]]]]) -> Any:
+    """``content`` (a string, or text-only ``input_text`` parts) cut to ``budget`` like the full-injection control, emitted in
+    the request's order.
+
+    The request writes each user row ``[lead][plugin + "\\n\\n"][block]`` (recall last: the newest fence it carries); full
+    injection writes ``[lead][block]["\\n\\n" + plugin]``. The item's genuine injections (``spans``, from
+    ``_protected_spans``) are rewritten as the control (``_as_control``), the control is cut with the existing budget
+    functions and its head is emitted back in the request's order (``_restore_order``). ``None`` without spans (the caller
+    cuts as before)."""
+    texts = [content] if isinstance(content, str) else [part["text"] for part in content]
+    if not spans or len(spans) != len(texts) or not any(spans):
+        return None
+    controls = [_as_control(text, found) for text, found in zip(texts, spans)]
+    if isinstance(content, str):
+        return _restore_order(controls[0], _text_within_budget(controls[0], budget, tail=False), spans[0])
+    parts = _truncate_input_text_parts([{**part, "text": text} for part, text in zip(content, controls)], budget, tail=False)
+    out = []
+    for at, part in enumerate(parts):
+        text = _restore_order(controls[at], part["text"], spans[at])
+        if text is None:
+            return None
+        out.append({**part, "text": text})
+    return out
+
+
 def _has_retainable_image_content(item: Any) -> bool:
     """True for a converted Responses message with a valid ``input_image`` part (only the
     adapter-owned shape counts, so empty multipart placeholders never become durable history)."""
@@ -301,7 +386,7 @@ def prune_pre_checkpoint_items(
     items: list[dict[str, Any]],
     retained_user_token_budget: int = RETAINED_USER_MESSAGE_TOKEN_BUDGET,
     retained_summary_token_budget: int = RETAINED_SUMMARY_TOKEN_BUDGET,
-    enable_summary_retention: bool = True, item_sources: Optional[list[Any]] = None,
+    enable_summary_retention: bool = True, item_sources: Optional[list[Any]] = None, recall_injections: Any = (),
 ) -> list[dict[str, Any]]:
     """Restructure Responses input around the newest compaction checkpoint.
 
@@ -324,6 +409,8 @@ def prune_pre_checkpoint_items(
       that is itself a canonical summary carrier is read from the SOURCE and retained as a
       synthesized ``role="assistant"`` message.
     - ``enable_summary_retention`` is a test override, not a config surface.
+    - ``recall_injections`` is the request's recall protection (``memory_context.RecallInjection``): a boundary user
+      message carrying any of them is cut like the full-injection control with the recall last (``_cut_keeping_recall``).
 
     The server drops every input item that precedes a replayed ``compaction`` item (live-verified Aug 2026),
     so sending pre-checkpoint history is dead weight AND silently erases the user's plaintext asks —
@@ -367,7 +454,8 @@ def prune_pre_checkpoint_items(
             retained_reversed.append(retained_item)
             summary_remaining -= cost
 
-    for item, source in zip(reversed(pre), reversed(pre_sources)):
+    protected = _protected_spans(items, recall_injections) if recall_injections else {}  # counted over the whole request
+    for index, item, source in zip(range(len(pre) - 1, -1, -1), reversed(pre), reversed(pre_sources)):
         if not isinstance(item, dict):
             continue
         # Source-based detection sees past a lossy conversion; it only fires
@@ -404,11 +492,14 @@ def prune_pre_checkpoint_items(
                 retained_reversed.append(item)
                 user_remaining -= cost
             else:
+                # Recall the request injected is cut like the full-injection control and kept last (_cut_keeping_recall).
+                reserved = _cut_keeping_recall(content, user_remaining, protected.get(index)) \
+                    if index in protected and item is not brief and (isinstance(content, str) or parts_cost is not None) else None
                 if isinstance(content, str):
-                    head = _text_within_budget(content, user_remaining, tail=item is brief)
+                    head = reserved if reserved is not None else _text_within_budget(content, user_remaining, tail=item is brief)
                     keep = bool(head.strip())
                 elif parts_cost is not None:
-                    head = _truncate_input_text_parts(content, user_remaining, tail=item is brief)
+                    head = reserved if reserved is not None else _truncate_input_text_parts(content, user_remaining, tail=item is brief)
                     keep = any(part["text"].strip() for part in head)
                 else:
                     keep = False
